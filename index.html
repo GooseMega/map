@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><meta name="referrer" content="strict-origin-when-cross-origin">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src https://tile.openstreetmap.org; form-action 'none'">
+<title>Where is the goose?</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:flex;font:16px/1.45 ui-rounded,"SF Pro Rounded",system-ui,sans-serif;color:#17324d;background:#eaf4fb}
+#side{width:320px;padding:24px 20px;display:flex;flex-direction:column;gap:14px;background:#fff;z-index:2}
+h1{margin:0;font-size:26px;line-height:1.15}
+#when{font-size:20px;font-weight:700}
+#note{color:#4c6377;font-size:14px;margin:0}
+#problem{background:#fff1d6;border-radius:10px;padding:10px 12px;font-size:14px}
+#problem:empty{display:none}
+button{font:inherit;font-weight:700;border:0;border-radius:12px;padding:11px 14px;cursor:pointer;background:#ff8a1f;color:#2b1500}
+button:disabled{background:#e3e9ee;color:#5c6f80;cursor:default}
+button:focus-visible{outline:3px solid #17324d;outline-offset:2px}
+h2{font-size:15px;margin:6px 0 0}
+#list{overflow:auto;flex:1;display:flex;flex-direction:column;gap:4px;min-height:80px}
+#list button{background:none;color:inherit;font-weight:500;font-size:14px;text-align:left;padding:7px 10px;border-radius:8px}
+#list button:hover,#list button[aria-pressed=true]{background:#e2f0fa}
+#map{flex:1;position:relative;overflow:hidden;cursor:grab;touch-action:none;background:#dde8ee}
+#map.drag{cursor:grabbing}
+#map img{position:absolute;width:256px;height:256px;user-select:none;-webkit-user-drag:none}
+.dot{position:absolute;width:12px;height:12px;margin:-6px;border-radius:50%;background:#1f78c8;border:2px solid #fff;opacity:.6}
+#ring{position:absolute;border-radius:50%;background:#ff8a1f33;border:2px solid #ff8a1f;transform:translate(-50%,-50%)}
+#pin{position:absolute;width:52px;height:52px;margin:-26px;border-radius:50%;background:#fff;border:4px solid #ff8a1f;font-size:28px;display:grid;place-items:center;box-shadow:0 3px 10px #0005}
+#zoom{position:absolute;right:14px;top:14px;display:flex;flex-direction:column;gap:6px;z-index:3}
+#zoom button{width:44px;height:44px;padding:0;font-size:22px;background:#fff;color:#17324d;box-shadow:0 1px 5px #0004}
+#credit{position:absolute;right:0;bottom:0;background:#fffd;padding:2px 8px;font-size:12px;z-index:3}
+#layer,#marks{position:absolute;inset:0}#marks{pointer-events:none}
+#lock{position:fixed;inset:0;z-index:9;background:#eaf4fb;display:grid;place-items:center;padding:20px}#lock[hidden]{display:none}
+#lock form{background:#fff;border-radius:18px;padding:26px;width:min(380px,100%);display:flex;flex-direction:column;gap:14px}
+#lock input[type=password]{font:inherit;padding:12px;border:2px solid #9db3c4;border-radius:10px;width:100%}
+@media(max-width:700px){body{flex-direction:column-reverse}#side{width:100%;height:46vh;padding:16px}}
+</style></head><body data-online>
+<div id="lock" hidden><form><h1>Where is the goose?</h1><label>Passphrase<br><input type="password" id="secret" autocomplete="current-password" autocapitalize="off" required></label>
+<label><input type="checkbox" id="keep"> Remember on this phone</label><button>Open the map</button><div id="wrong" role="alert"></div></form></div>
+<div id="side"><h1>Where is the goose?</h1><div><div id="when" aria-live="polite">Looking…</div><p id="note"></p></div>
+<div id="problem" role="status"></div><button id="now" disabled>Check again</button><h2>Seen before</h2><div id="list"></div></div>
+<div id="map"><div id="layer"></div><div id="marks"></div>
+<div id="zoom"><button id="in" aria-label="Zoom in">+</button><button id="out" aria-label="Zoom out">−</button><button id="home" aria-label="Back to the goose">🪿</button></div>
+<div id="credit">© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors</div></div>
+<script>
+const $=id=>document.getElementById(id),map=$('map'),layer=$('layer'),marks=$('marks')
+let z=16,cx=0,cy=0,data=null,pick=0,tiles=new Map()   // cx, cy: middle of the map, from 0 to 1
+const X=lon=>(lon+180)/360,Y=lat=>{const s=Math.sin(lat*Math.PI/180);return .5-Math.log((1+s)/(1-s))/(4*Math.PI)}
+const clock=t=>new Date(t*1000).toLocaleString([],{weekday:'short',hour:'numeric',minute:'2-digit'})
+const ago=t=>{const m=Math.max(0,Math.floor((Date.now()/1000-t)/60));return m<1?'just now':m<90?m+' min ago':m<2880?Math.floor(m/60)+' hours ago':Math.floor(m/1440)+' days ago'}
+function mark(id,cls,x,y,text){const e=document.createElement('div');if(id)e.id=id;if(cls)e.className=cls;if(text)e.textContent=text;e.style.left=x+'px';e.style.top=y+'px';marks.append(e);return e}
+function draw(){
+  if(!data||!data.seen.length)return
+  const size=256*2**z,w=map.clientWidth,h=map.clientHeight,ox=cx*size-w/2,oy=cy*size-h/2,n=2**z,keep=new Set()
+  for(let i=Math.floor(ox/256);i*256<ox+w;i++)for(let j=Math.floor(oy/256);j*256<oy+h;j++){
+    if(j<0||j>=n)continue
+    const k=z+'/'+((i%n)+n)%n+'/'+j;keep.add(k)
+    let t=tiles.get(k);if(!t){t=new Image();t.alt='';t.draggable=false;t.src='https://tile.openstreetmap.org/'+k+'.png';tiles.set(k,t);layer.append(t)}
+    t.style.left=Math.round(i*256-ox)+'px';t.style.top=Math.round(j*256-oy)+'px'}
+  for(const[k,t]of tiles)if(!keep.has(k)){t.remove();tiles.delete(k)}
+  marks.replaceChildren()
+  const at=s=>[X(s.lon)*size-ox,Y(s.lat)*size-oy]
+  data.seen.slice(0,60).forEach((s,i)=>{if(i!==pick)mark('','dot',...at(s))})
+  const s=data.seen[pick],[x,y]=at(s),r=mark('ring','',x,y),px=2*s.meters*size/(40075017*Math.cos(s.lat*Math.PI/180))
+  r.style.width=r.style.height=px+'px';mark('pin','',x,y,'🪿')}
+function go(i){pick=i;const s=data.seen[i];cx=X(s.lon);cy=Y(s.lat);words();draw()}
+function words(){
+  const s=data.seen[pick],wait=Math.ceil((data.next-Date.now()/1000)/60)
+  $('when').textContent=s?(pick?'Was here ':'Seen ')+ago(s.time):'Not seen in the last 7 days'
+  $('note').textContent=s?clock(s.time)+', somewhere inside the orange circle.':'The toy needs power, and an iPhone has to pass near it.'
+  $('problem').textContent=data.problem||''
+  if(online)$('note').textContent+=' The Mac last asked Apple '+ago(data.asked)+'.'
+  $('now').disabled=wait>0;$('now').textContent=wait>0?'Check again in '+wait+' min':'Check again'
+  const top=$('list').scrollTop
+  $('list').replaceChildren(...data.seen.slice(0,60).map((s,i)=>{const b=document.createElement('button');b.textContent=clock(s.time)+' · '+ago(s.time);b.setAttribute('aria-pressed',i===pick);b.onclick=()=>go(i);return b}))
+  $('list').scrollTop=top}
+let asking=false
+// The online copy only holds scrambled data. The passphrase unscrambles it here, on this device.
+const online=document.body.hasAttribute('data-online'),bytes=t=>Uint8Array.from(atob(t),c=>c.charCodeAt(0))
+let secret='',key=null,salt='',timer=0
+const tidy=t=>t.toLowerCase().replace(/[^a-z0-9]/g,'')
+async function fetchOnline(){
+  const r=await fetch('data.json?'+Date.now(),{cache:'no-store'});if(!r.ok)throw 0
+  const d=await r.json()
+  if(!key||salt!==d.salt){const k=await crypto.subtle.importKey('raw',new TextEncoder().encode(secret),'PBKDF2',false,['deriveKey'])
+    key=await crypto.subtle.deriveKey({name:'PBKDF2',hash:'SHA-256',salt:bytes(d.salt),iterations:d.rounds},k,{name:'AES-GCM',length:256},false,['decrypt']);salt=d.salt}
+  let open;try{open=await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes(d.iv)},key,bytes(d.box))}catch(e){key=null;throw 'secret'}
+  return{...JSON.parse(new TextDecoder().decode(open)),next:0}}
+async function ask(now){
+  if(asking)return;asking=true
+  if(now){$('now').disabled=true;$('now').textContent=online?'Loading…':'Asking Apple…'}
+  try{let d;if(online)d=await fetchOnline();else{const r=await fetch(now?'/toy?now':'/toy',{headers:{'X-Goose':'1'}});if(!r.ok)throw 0;d=await r.json()}
+    const old=data&&data.seen[0]&&data.seen[0].time;data=d
+    if(d.seen.length&&(old!==d.seen[0].time||now))go(0);else{words();draw()}}
+  catch(e){
+    if(e==='secret'){asking=false;return 'secret'}
+    $('problem').textContent=online?'Could not load the map. Check the internet connection.':'The map program has stopped. Double-click "Toy map website" in the game folder.';$('now').disabled=!online;if(!data)$('when').textContent='Map is asleep'}
+  asking=false}
+function zoom(d,px=map.clientWidth/2,py=map.clientHeight/2){
+  const nz=Math.min(19,Math.max(3,z+d));if(nz===z)return
+  const a=256*2**z,b=256*2**nz,dx=px-map.clientWidth/2,dy=py-map.clientHeight/2;cx+=dx/a-dx/b;cy+=dy/a-dy/b;z=nz;draw()}
+let hold=null,spin=0
+map.onpointerdown=e=>{if(e.target.closest('#zoom,#credit'))return;hold=[e.clientX,e.clientY];map.setPointerCapture(e.pointerId);map.classList.add('drag')}
+map.onpointermove=e=>{if(!hold)return;const s=256*2**z;cx-=(e.clientX-hold[0])/s;cy-=(e.clientY-hold[1])/s;hold=[e.clientX,e.clientY];draw()}
+map.onpointerup=map.onpointercancel=()=>{hold=null;map.classList.remove('drag')}
+map.addEventListener('wheel',e=>{e.preventDefault();spin+=e.deltaY;if(Math.abs(spin)>60){const b=map.getBoundingClientRect();zoom(spin>0?-1:1,e.clientX-b.left,e.clientY-b.top);spin=0}},{passive:false})
+$('in').onclick=()=>zoom(1);$('out').onclick=()=>zoom(-1);$('home').onclick=()=>{if(data&&data.seen.length){z=16;go(0)}}
+$('now').onclick=()=>ask(true);addEventListener('resize',draw)
+async function start(){const bad=await ask()==='secret';if(online){$('lock').hidden=!bad;$('wrong').textContent=bad?'That passphrase did not open the map.':''}
+  if(bad){localStorage.removeItem('goose');return}
+  if(online&&$('keep').checked)localStorage.setItem('goose',secret)
+  clearInterval(timer);timer=setInterval(()=>ask(),online?300000:60000)}
+if(online){
+  document.querySelector('#lock form').onsubmit=e=>{e.preventDefault();secret=tidy($('secret').value);key=null;$('wrong').textContent='Opening…';start()}
+  secret=localStorage.getItem('goose')||'';if(secret)start();else $('lock').hidden=false
+}else start()
+</script></body></html>
